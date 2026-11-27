@@ -242,11 +242,12 @@ class _ThumbnailWidget(QWidget):
 
     def __init__(self, ph: int, ver: str,
                  is_latest: bool = False, dim: float = 1.0,
-                 thumb_h: int = 113, parent=None):
+                 thumb_h: int = 113, is_published: bool = False, parent=None):
         super().__init__(parent)
         self._ph = ph
         self._ver = ver
         self._is_latest = is_latest
+        self._is_published = is_published
         self._dim = dim
         self._hovered = False
         self.setFixedHeight(thumb_h)
@@ -316,9 +317,12 @@ class _ThumbnailWidget(QWidget):
             p.drawText(x + 7, y + bh - 5, text)
             return bw_
 
-        # Badge top-left — LATEST only (publish status is not tracked for hip files)
+        # Badges top-left: LATEST, then PUB if a publish snapshot exists
+        bx = margin
         if self._is_latest:
-            draw_badge(margin, margin, "LATEST", QColor(C_ACCENT), QColor("white"))
+            bx += draw_badge(bx, margin, "LATEST", QColor(C_ACCENT), QColor("white")) + 6
+        if self._is_published:
+            draw_badge(bx, margin, "PUB", QColor(C_OK), QColor("#10331b"))
 
         # Version text bottom-left (mono bold)
         mf = QFont("JetBrains Mono" if QFontDatabase.hasFamily("JetBrains Mono") else "Courier New")
@@ -367,11 +371,13 @@ class _HipCard(QFrame):
     selected_changed = Signal(object)
 
     def __init__(self, hip_path: Path, parsed: dict | None, is_latest: bool,
-                 all_versions: list, density: str = "regular", parent=None):
+                 all_versions: list, density: str = "regular",
+                 is_published: bool = False, parent=None):
         super().__init__(parent)
         self._hip_path = hip_path
         self._parsed = parsed
         self._is_latest = is_latest
+        self._is_published = is_published
         self._all_versions = all_versions
         self._selected = False
         self.setFrameShape(QFrame.NoFrame)
@@ -405,7 +411,8 @@ class _HipCard(QFrame):
 
         thumb_h = DENSITY_THUMB_H.get(density, 113)
         self._thumb = _ThumbnailWidget(ph=ph, ver=ver, is_latest=self._is_latest,
-                                       dim=dim, thumb_h=thumb_h)
+                                       dim=dim, thumb_h=thumb_h,
+                                       is_published=self._is_published)
         self._thumb.card_clicked.connect(lambda: self.selected_changed.emit(self))
         self._thumb.open_clicked.connect(lambda: self.open_requested.emit(str(self._hip_path)))
         self._thumb.copy_clicked.connect(lambda: self.copy_requested.emit(str(self._hip_path)))
@@ -461,6 +468,10 @@ class _HipCard(QFrame):
     @property
     def parsed(self) -> dict | None:
         return self._parsed
+
+    @property
+    def is_published(self) -> bool:
+        return self._is_published
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +711,8 @@ class _DetailDrawer(QFrame):
         self._btn_reveal.clicked.connect(lambda: self._current_path and self.reveal_requested.emit(self._current_path))
         lay.addWidget(acts)
 
-    def show_hip(self, hip_path: Path, parsed: dict | None, all_versions: list):
+    def show_hip(self, hip_path: Path, parsed: dict | None, all_versions: list,
+                 published: bool = False):
         self._current_path = str(hip_path)
         task = (parsed.get("task", "unknown") if parsed else "unknown") or "unknown"
         ver  = (parsed.get("version_str", "v???") if parsed else "v???") or "v???"
@@ -715,6 +727,7 @@ class _DetailDrawer(QFrame):
             ("name", hip_path.name),
             ("size", _format_size(hip_path.stat().st_size) if hip_path.exists() else "—"),
             ("saved", _format_date_full(hip_path.stat().st_mtime) if hip_path.exists() else "—"),
+            ("published", "yes" if published else "no"),
         ]
         self._body_lay.insertWidget(0, self._make_kv_section("File", kvs))
         self._body_lay.insertWidget(1, self._make_history_section(all_versions, hip_path))
@@ -972,10 +985,14 @@ class FileManagerWindow(QMainWindow):
         self._group_mode = "task"
         self._task_filter: str | None = None  # None = all
         self._selected_card: _HipCard | None = None
+        self._selected_path: str | None = None
         self._task_groups: list[_TaskGroup] = []
         self._all_cards: list[_HipCard] = []
+        self._records: list[dict] = []  # data model: one dict per hip on disk
         self._drawer_visible = True
+        self._ui_ready = False
         self._build_ui()
+        self._ui_ready = True
         self._populate_projects()
 
     # ------------------------------------------------------------------
@@ -1024,6 +1041,8 @@ class FileManagerWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, self._refresh_hips)
         QShortcut(QKeySequence("Return"), self, self._open_selected)
         QShortcut(QKeySequence("N"), self, self._on_new_version)
+        QShortcut(QKeySequence("Ctrl+C"), self, self._copy_selected)
+        QShortcut(QKeySequence("Ctrl+F"), self, self._focus_search)
 
     def _build_titlebar(self) -> QWidget:
         bar = QFrame()
@@ -1070,19 +1089,16 @@ class FileManagerWindow(QMainWindow):
 
         lay.addStretch()
 
-        # Search (static UI element)
-        search_frame = QFrame()
-        search_frame.setStyleSheet(f"QFrame {{ background: {C_BG}; border: 1px solid {C_LINE}; border-radius: 5px; }}")
-        sf_lay = QHBoxLayout(search_frame)
-        sf_lay.setContentsMargins(8, 5, 8, 5)
-        sf_lay.setSpacing(8)
-        search_lbl = QLabel("Search…")
-        search_lbl.setStyleSheet(f"color: {C_TEXT3}; font-size: 12px; background: transparent; border: none;")
-        kbd_lbl = QLabel("F5")
-        kbd_lbl.setStyleSheet(f"color: {C_TEXT3}; font-size: 10px; font-family: 'JetBrains Mono', monospace; background: {C_BG3}; border: 1px solid {C_LINE}; border-radius: 3px; padding: 1px 5px;")
-        sf_lay.addWidget(search_lbl)
-        sf_lay.addWidget(kbd_lbl)
-        lay.addWidget(search_frame)
+        # Search — filters cards by filename/task substring
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("Search…  (Ctrl+F)")
+        self._search.setClearButtonEnabled(True)
+        self._search.setFixedWidth(210)
+        self._search.setToolTip("Filter versions by name (Ctrl+F, Esc to clear)")
+        self._search.textChanged.connect(lambda _t: self._rebuild_view())
+        esc = QShortcut(QKeySequence("Escape"), self._search, self._clear_search)
+        esc.setContext(Qt.WidgetShortcut)
+        lay.addWidget(self._search)
 
         # Refresh button
         refresh_btn = QPushButton("↺")
@@ -1190,13 +1206,13 @@ class FileManagerWindow(QMainWindow):
         lay.setContentsMargins(14, 5, 14, 5)
         lay.setSpacing(16)
 
-        self._status_conn = QLabel("● connected")
+        self._status_conn = QLabel("● houdini" if "hou" in sys.modules else "● standalone")
         self._status_conn.setStyleSheet(f"color: {C_OK}; font-family: 'JetBrains Mono', monospace; font-size: 11px;")
         self._status_files = QLabel("0 hip files")
         self._status_files.setStyleSheet(f"color: {C_TEXT3}; font-family: 'JetBrains Mono', monospace; font-size: 11px;")
         self._status_entity = QLabel("")
         self._status_entity.setStyleSheet(f"color: {C_TEXT}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500;")
-        hints = QLabel("F5 refresh · ↵ open · ⌘C copy")
+        hints = QLabel("F5 refresh · ↵ open · Ctrl+C copy · Ctrl+F search · N new")
         hints.setStyleSheet(f"color: {C_TEXT4}; font-family: 'JetBrains Mono', monospace; font-size: 11px;")
 
         lay.addWidget(self._status_conn)
@@ -1246,52 +1262,49 @@ class FileManagerWindow(QMainWindow):
         self._refresh_hips()
 
     def _refresh_hips(self):
-        self._clear_cards()
+        """Rescan the current shot's work dir into the data model, then rebuild."""
         project = self._project_combo.currentData()
         seq = self._seq_combo.currentText()
         shot = self._shot_combo.currentText()
+        self._records = []
         if not all([project, seq, shot]):
+            self._clear_cards()
             self._status_files.setText("0 hip files")
             self._status_entity.setText("")
+            self._rebuild_chip_filters()
             return
 
         entity = f"{seq}_{shot}"
         self._status_entity.setText(entity)
         work_dir = pipeline.shot_work_houdini(project["folder"], seq, shot)
-        hips = pipeline.find_hip_files(work_dir)
-
-        # Group by task
-        task_map: dict[str, list[Path]] = {}
-        for hip in hips:
+        for hip in pipeline.find_hip_files(work_dir):
             parsed = pipeline.parse_hip_filename(hip.name)
             task = (parsed.get("task", "unknown") if parsed else "unknown") or "unknown"
-            task_map.setdefault(task, []).append(hip)
+            self._records.append({
+                "path": hip,
+                "parsed": parsed,
+                "task": task,
+                "published": self._is_published(hip, parsed),
+                "mtime": hip.stat().st_mtime if hip.exists() else 0.0,
+            })
 
-        self._all_cards = []
-        self._task_groups = []
-
-        for task in sorted(task_map.keys()):
-            versions = sorted(task_map[task])
-            cards = []
-            for hip in versions:
-                parsed = pipeline.parse_hip_filename(hip.name)
-                is_latest = hip == versions[-1]
-                card = _HipCard(hip, parsed, is_latest, versions, self._density)
-                card.open_requested.connect(self._on_open_path)
-                card.copy_requested.connect(self._on_copy_path)
-                card.reveal_requested.connect(self._on_reveal_path)
-                card.selected_changed.connect(self._on_card_selected)
-                cards.append(card)
-                self._all_cards.append(card)
-
-            new_card = _NewVersionCard()
-            new_card.clicked.connect(lambda t=task: self._new_version_for_task(t))
-            grp = _TaskGroup(task, cards, new_card, density=self._density)
-            self._task_groups.append(grp)
-
+        n = len(self._records)
+        n_tasks = len({r["task"] for r in self._records})
+        self._status_files.setText(f"{n} hip file{'s' if n != 1 else ''} · {n_tasks} task{'s' if n_tasks != 1 else ''}")
         self._rebuild_chip_filters()
-        self._apply_filters()
-        self._status_files.setText(f"{len(hips)} hip file{'s' if len(hips) != 1 else ''} · {len(task_map)} task{'s' if len(task_map) != 1 else ''}")
+        self._rebuild_view()
+
+    @staticmethod
+    def _is_published(hip: Path, parsed: dict | None) -> bool:
+        """True if this work version has a hip publish snapshot on disk."""
+        if not parsed:
+            return False
+        entity_root = pipeline.entity_root_from_hip(hip)
+        pub = pipeline.build_hip_publish_path(
+            entity_root, parsed["entity"], parsed["task"],
+            parsed.get("descriptor", ""), parsed["version"],
+        )
+        return pub.exists()
 
     def _clear_cards(self):
         while self._scroll_lay.count() > 1:
@@ -1309,8 +1322,13 @@ class FileManagerWindow(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
 
+        # Drop a stale filter if its task no longer exists
+        tasks = {r["task"] for r in self._records}
+        if self._task_filter is not None and self._task_filter not in tasks:
+            self._task_filter = None
+
         # "All" chip
-        all_btn = QPushButton(f"All  {len(self._all_cards)}")
+        all_btn = QPushButton(f"All  {len(self._records)}")
         all_btn.setObjectName("chip-btn")
         all_btn.setProperty("active", "true" if self._task_filter is None else "false")
         all_btn.setCursor(Qt.PointingHandCursor)
@@ -1319,9 +1337,8 @@ class FileManagerWindow(QMainWindow):
 
         # Per-task chips
         task_counts: dict[str, int] = {}
-        for card in self._all_cards:
-            task = (card.parsed.get("task", "unknown") if card.parsed else "unknown") or "unknown"
-            task_counts[task] = task_counts.get(task, 0) + 1
+        for rec in self._records:
+            task_counts[rec["task"]] = task_counts.get(rec["task"], 0) + 1
 
         for task, count in sorted(task_counts.items()):
             btn = QPushButton(f"{task}  {count}")
@@ -1341,37 +1358,83 @@ class FileManagerWindow(QMainWindow):
     def _set_task_filter(self, task: str | None):
         self._task_filter = task
         self._rebuild_chip_filters()
-        self._apply_filters()
+        self._rebuild_view()
 
-    def _apply_filters(self):
-        # Remove existing groups from scroll
-        while self._scroll_lay.count() > 1:
-            item = self._scroll_lay.takeAt(0)
-            if item.widget():
-                item.widget().hide()
-                self._scroll_lay.removeItem(item)
+    def _rebuild_view(self):
+        """Rebuild all cards/groups from the data model per the current filters."""
+        if not self._ui_ready:
+            return
+        self._clear_cards()
 
         view = self._view_seg.value()
-        idx = 0
-        for grp in self._task_groups:
-            task = grp._task
-            if self._task_filter is not None and task != self._task_filter:
-                continue
-            self._scroll_lay.insertWidget(idx, grp)
-            grp.show()
-            idx += 1
+        query = self._search.text().strip().lower()
+
+        # Per-task version lists from the FULL model (latest flags + drawer
+        # history must ignore filtering).
+        task_map: dict[str, list[dict]] = {}
+        for rec in self._records:
+            task_map.setdefault(rec["task"], []).append(rec)
+        latest = {task: recs[-1]["path"] for task, recs in task_map.items()}
+
+        def visible(rec: dict) -> bool:
+            if self._task_filter is not None and rec["task"] != self._task_filter:
+                return False
+            if view == "latest" and rec["path"] != latest[rec["task"]]:
+                return False
+            if view == "published" and not rec["published"]:
+                return False
+            if query and query not in rec["path"].name.lower():
+                return False
+            return True
+
+        shown = [rec for rec in self._records if visible(rec)]
+
+        def make_card(rec: dict) -> _HipCard:
+            versions = [r["path"] for r in task_map[rec["task"]]]
+            card = _HipCard(rec["path"], rec["parsed"],
+                            rec["path"] == latest[rec["task"]], versions,
+                            self._density, is_published=rec["published"])
+            card.open_requested.connect(self._on_open_path)
+            card.copy_requested.connect(self._on_copy_path)
+            card.reveal_requested.connect(self._on_reveal_path)
+            card.selected_changed.connect(self._on_card_selected)
+            self._all_cards.append(card)
+            return card
+
+        if self._group_mode == "flat":
+            cards = [make_card(r) for r in sorted(shown, key=lambda r: r["mtime"], reverse=True)]
+            if cards:
+                grid = _CardGrid(density=self._density)
+                grid.set_cards(cards)
+                self._scroll_lay.insertWidget(0, grid)
+        else:
+            idx = 0
+            for task in sorted({rec["task"] for rec in shown}):
+                cards = [make_card(r) for r in shown if r["task"] == task]
+                new_card = _NewVersionCard()
+                new_card.clicked.connect(lambda t=task: self._new_version_for_task(t))
+                grp = _TaskGroup(task, cards, new_card, density=self._density)
+                self._task_groups.append(grp)
+                self._scroll_lay.insertWidget(idx, grp)
+                idx += 1
+
+        # Restore selection if the card is still visible
+        if self._selected_path:
+            for card in self._all_cards:
+                if str(card.hip_path) == self._selected_path:
+                    self._select_card(card, ensure_drawer=False)
+                    break
 
     def _on_view_changed(self, value: str):
-        # Could filter cards by latest/published — placeholder
-        self._apply_filters()
+        self._rebuild_view()
 
     def _on_density_changed(self, density: str):
         self._density = density
-        for grp in self._task_groups:
-            grp.set_density(density)
+        self._rebuild_view()
 
     def _on_group_changed(self, mode: str):
         self._group_mode = mode
+        self._rebuild_view()
 
     def _toggle_drawer(self):
         self._drawer_visible = not self._drawer_visible
@@ -1382,25 +1445,50 @@ class FileManagerWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_card_selected(self, card: _HipCard):
+        self._select_card(card, ensure_drawer=True)
+
+    def _select_card(self, card: _HipCard, ensure_drawer: bool = True):
         if self._selected_card and self._selected_card is not card:
             self._selected_card.set_selected(False)
         self._selected_card = card
+        self._selected_path = str(card.hip_path)
         card.set_selected(True)
 
-        # Get all versions for this task
+        # All versions for this task, from the model (unaffected by filters)
         task = (card.parsed.get("task", "unknown") if card.parsed else "unknown") or "unknown"
-        same_task = [c.hip_path for c in self._all_cards
-                     if (c.parsed.get("task") if c.parsed else "unknown") == task]
+        same_task = [r["path"] for r in self._records if r["task"] == task]
 
-        self._drawer.show_hip(card.hip_path, card.parsed, same_task)
-        if not self._drawer_visible:
+        self._drawer.show_hip(card.hip_path, card.parsed, same_task,
+                              published=card.is_published)
+        if ensure_drawer and not self._drawer_visible:
             self._toggle_drawer()
+
+    # ------------------------------------------------------------------
+    # Search / shortcuts
+    # ------------------------------------------------------------------
+
+    def _focus_search(self):
+        self._search.setFocus()
+        self._search.selectAll()
+
+    def _clear_search(self):
+        if self._search.text():
+            self._search.clear()
+        self._search.clearFocus()
+
+    def _copy_selected(self):
+        if self._search.hasFocus():
+            return
+        if self._selected_card:
+            self._on_copy_path(str(self._selected_card.hip_path))
 
     # ------------------------------------------------------------------
     # Hip actions
     # ------------------------------------------------------------------
 
     def _open_selected(self):
+        if self._search.hasFocus():
+            return
         if self._selected_card:
             self._on_open_path(str(self._selected_card.hip_path))
 
@@ -1478,6 +1566,8 @@ class FileManagerWindow(QMainWindow):
         self._shot_combo.setCurrentText(shot)
 
     def _on_new_version(self):
+        if self._search.hasFocus():
+            return
         project = self._project_combo.currentData()
         seq = self._seq_combo.currentText()
         shot = self._shot_combo.currentText()

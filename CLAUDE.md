@@ -94,6 +94,7 @@ Houdini-PC-pipeline/
 | Deadline Monitor | **Thinkbox** shelf → **Open Monitor**, or run `/opt/Thinkbox/Deadline10/bin/deadlinemonitor` |
 | Deadline check | **Thinkbox** shelf → **Check Deadline** — prints connectivity diagnostics to Python Shell |
 | Houdini MCP (Claude Code control) | **MCP** shelf → **Toggle MCP Server** — starts listener on `localhost:9876`. See `docs/houdini_mcp_setup.md` |
+| Bria AI tools | **Bria AI** shelf, or Tab → `bria_*` HDAs in /obj or /img. Dashboard via Python Panel. See `docs/bria_setup.md` |
 | Kimodo text-to-motion | Pane tab → **New Pane Tab Type → Kimodo**. Generates clips into the motion library and imports the BVH. See `docs/kimodo_setup.md` |
 
 ## Workflow — collaborating with Claude
@@ -222,6 +223,8 @@ HOUDINI_PATH = $HOUDINI_PIPELINE_ROOT/houdini;&
 A separate Houdini package at `~/houdini21.0/packages/deadline.json` wires the Deadline submitter (adds the submitter to `PYTHONPATH` and the Deadline HDA to `HOUDINI_OTLSCAN_PATH`, and a custom shelf at `~/houdini21.0/toolbar/deadline.shelf` registers the Thinkbox tools). The package and `houdini.env` coexist — Houdini merges environment from both. See `docs/deadline_setup.md` for the full integration model.
 
 `HOUDINI_PATH` is also what makes `houdini/python_panels/*.pypanel` discoverable, so Python Panels live in the repo rather than a version-specific prefs directory.
+
+Bria's Houdini-tools are wired the same way via `~/houdini21.0/packages/bria.json` pointing at the sibling repo `~/projects/Houdini-tools/`. See `docs/bria_setup.md`.
 
 ## Houdini API Reference
 
